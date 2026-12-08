@@ -1,0 +1,14 @@
+{
+  "mode":     { "type": "dropdown", "value": 2, "text": "Scene", "items": ["Single plant", "Bouquet", "Garden", "Aurora", "Koi pond", "Space"] },
+  "flower":   { "type": "dropdown", "value": 0, "text": "Flower", "items": ["Bougainvillea", "Rose", "Lily", "Tulip", "Sunflower", "Daisy", "Cherry blossom", "Bonsai", "Mixed"] },
+  "theme":    { "type": "dropdown", "value": 0, "text": "Colours", "items": ["Auto: light by day, dark by night", "Night (full colour)", "Day (linen)", "Love (rose tones, heart sun)"] },
+  "time":     { "type": "dropdown", "value": 0, "text": "Time of day", "items": ["Follow the clock", "Always day", "Always night", "Sunset"] },
+  "font":     { "type": "slider", "value": 7, "text": "Character size", "min": 5, "max": 28, "step": 1 },
+  "speed":    { "type": "slider", "value": 3, "text": "Speed", "min": 0.5, "max": 5, "step": 0.25 },
+  "cycle":    { "type": "slider", "value": 0, "text": "Seconds per bloom cycle (0 = stay bloomed)", "min": 0, "max": 180, "step": 5 },
+  "fps":      { "type": "slider", "value": 60, "text": "Frame rate (lower = less CPU)", "min": 10, "max": 60, "step": 5 },
+  "edges":    { "type": "checkbox", "value": false, "text": "Line glyphs on outlines ( / | \\ - )" },
+  "sparkles": { "type": "checkbox", "value": true, "text": "Sparkles" },
+  "caption":  { "type": "checkbox", "value": false, "text": "Show 'bloom.compile()' caption" },
+  "hud":      { "type": "checkbox", "value": false, "text": "Show keyboard help" }
+}

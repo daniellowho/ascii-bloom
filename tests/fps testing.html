@@ -1,0 +1,10 @@
+<!DOCTYPE html>
+<!-- fps testing: fixed 30 fps (left) vs ?fps=auto (right), same seed. Serve the repo root: python -m http.server 8000,
+     then open http://localhost:8000/tests/fps%20testing.html -->
+<html><head><meta charset="utf-8"><title>fps testing</title>
+<style>body{margin:0;background:#000;display:flex;height:100vh}div{flex:1;position:relative}
+iframe{border:0;width:100%;height:100%}b{position:absolute;bottom:8px;left:8px;font:14px Consolas;color:#fff;background:#000a;padding:2px 8px}</style></head>
+<body>
+<div><iframe src="../wallpaper/index.html?seed=7&hud=0&themes=love&fps=30&showfps=1"></iframe><b>fixed 30 fps</b></div>
+<div><iframe src="../wallpaper/index.html?seed=7&hud=0&themes=love&fps=auto&showfps=1"></iframe><b>auto: 30 when busy, 15 idle</b></div>
+</body></html>

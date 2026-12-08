@@ -1,0 +1,6 @@
+bin/
+obj/
+*.mp4
+__pycache__/
+.vs/
+.claude/
