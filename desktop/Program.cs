@@ -30,7 +30,9 @@ static partial class Program
         using var mutex = new Mutex(true, "AsciiBloom.SingleInstance", out bool first);
         if (!first)
         {
-            // already running (started again from Explorer, a shortcut, a newer exe...): this copy takes over
+            // already running (started again from Explorer, a shortcut, a newer exe...): ask, then this copy takes over
+            if (MessageBox.Show("ASCII Bloom is already running.\n\nClose it and reload?", "ASCII Bloom",
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
             foreach (var p in System.Diagnostics.Process.GetProcessesByName("AsciiBloom"))
                 if (p.Id != Environment.ProcessId) try { p.Kill(); p.WaitForExit(3000); } catch { }
             try { if (!mutex.WaitOne(3000)) return; } catch (AbandonedMutexException) { } // the killed copy never released it: ours now
