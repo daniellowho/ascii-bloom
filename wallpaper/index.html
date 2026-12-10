@@ -70,7 +70,7 @@ if(SITE){ S.flower='bougainvillea'; if(['aurora','koi','space'].includes(S.mode)
 // the site and ?themes=love (the desktop exe): the theme is auto or love (L) only; T and the panel's theme row do nothing
 const LOVEONLY=SITE||Q.get('themes')==='love';
 if(LOVEONLY){ const love=Q.get('theme')==='love'; S.theme=love?'love':'color'; S.follow=!love; }
-let trans=null, pin=null;              // D key: animated sunset/sunrise, then the hour stays pinned
+let trans=null, pin=null;              // panel 'sunset/sunrise': animated sunset/sunrise, then the hour stays pinned
 function hourNow(){                  // ?hour=20.5 overrides (debug); 'day'/'night' pin noon/midnight
   if(trans){ const p=clamp((performance.now()-trans.t0)/9000), h=lerp(trans.h0,trans.h1,ease(p));
     if(p>=1){ pin=trans.h1%24; trans=null; } return h%24; }
@@ -122,6 +122,7 @@ const VARIETIES = {
 };
 const TYPES = Object.keys(VARIETIES);
 const FLOWERS = [...TYPES,...TREES,'mixed'];
+const HEAD = 0.75;   // every flower head: the user asked for them 25% smaller (trees and fillers untouched)
 const SZ = { lily:1, rose:0.78, tulip:0.72, bougainvillea:0.7, sunflower:1.1, daisy:0.72 };   // head size relative to a lily
 const PLANT = {                        // the rest of the plant: leaf shape, stem colour, side flowers
   lily:{},
@@ -141,8 +142,15 @@ const STEM0=[45,125,55], STEM1=[120,210,95];
 const cv=document.getElementById('c');            // 2D: stars, sparkles, caption, crossfade (and everything on the CPU path)
 const ctx=cv.getContext('2d');
 const glc=document.getElementById('g');           // WebGL2: the ASCII conversion runs in a shader (?gpu=0 forces the CPU path)
-const gl=Q.get('gpu')==='0'?null:glc.getContext('webgl2',{alpha:false,antialias:false});   // no preserveDrawingBuffer: it costs a full-screen copy per frame; crossfade() redraws instead
-if(!gl){ glc.style.display='none'; if(!Q.has('font')) S.font=9; if(!Q.has('fps')) S.fps=30; }   // CPU fallback: bigger cells, fewer frames
+let gl=Q.get('gpu')==='0'?null:glc.getContext('webgl2',{alpha:false,antialias:false});   // no preserveDrawingBuffer: it costs a full-screen copy per frame; crossfade() redraws instead
+function noGL(){ gl=null; glc.style.display='none'; if(!Q.has('font')) S.font=9; if(!Q.has('fps')) S.fps=30; }   // CPU fallback: bigger cells, fewer frames
+if(!gl) noGL();
+// in the desktop app: the renderer in use and script errors go to its log (errors also as a tray notice), each distinct one once
+const toHost=m=>{ try{ window.chrome?.webview?.postMessage(m); }catch(e){} }, told=new Set();
+addEventListener('error',e=>{ const m=`error: ${e.message} @${e.lineno}`; if(!told.has(m)){ told.add(m); toHost(m); } });
+// a GPU reset (driver update, sleep/resume) loses the context: ask for it back and rebuild the GL objects, instead of staying black
+glc.addEventListener('webglcontextlost',e=>{ e.preventDefault(); toHost('webgl context lost'); });
+glc.addEventListener('webglcontextrestored',()=>{ G=null; glAtlas(); toHost('webgl context restored'); });
 const off=document.createElement('canvas');
 // willReadFrequently keeps this small canvas on the CPU. On a GPU-accelerated canvas the hundreds of gradient
 // fills per frame stalled an Intel UHD 630 down to ~4 fps (the JS looked cheap; the GPU paid later).
@@ -160,7 +168,8 @@ function resize(){
   cellW=ctx.measureText('M').width; cellH=Math.ceil(S.font*dpr*1.12);
   cols=Math.ceil(W/cellW); rows=Math.ceil(H/cellH);
   off.width=cols*SS; off.height=rows*SS;
-  if(gl){ glc.width=W; glc.height=H; glAtlas(); }
+  if(gl){ glc.width=W; glc.height=H;
+    try{ glAtlas(); }catch(e){ toHost('webgl failed, using the CPU path: '+e.message); noGL(); G=null; return resize(); } }   // a driver that can't run the shader: draw on the CPU, not a black screen
   stars=[]; const n=Math.floor(cols*rows*0.006);
   for(let i=0;i<n;i++){ const big=Math.random()<0.2;          // a few bright stars, many faint ones
     stars.push({x:Math.floor(Math.random()*cols),y:Math.floor(Math.random()*rows*0.7),big,
@@ -199,6 +208,7 @@ function mkFlower(R,s,side,ped,pedAng,rad,maxOpen,delay){
 }
 function makePlant(R,o){
   const ty=o.type||'lily', cfg=PLANT[ty];
+  o.R*=HEAD;
   o.sideS0=o.sideS0??0.72; o.ped=o.ped??0.11; o.pedAng0=o.pedAng0??0.6;
   const side=Math.min(o.side,cfg.maxSide??9), sideOpen=ty==='bougainvillea'?side:o.sideOpen;   // every bougainvillea cluster blooms
   const p={x:o.x,y:o.y,angle:o.angle,len:o.len,curve:o.curve*(cfg.arch||1),w:o.w*(cfg.wMul||1),pal:o.pal,delay:o.delay||0,type:ty,
@@ -1481,7 +1491,8 @@ function glSetup(){
     if(!gl.getShaderParameter(o,gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(o)); return o; };
   const pr=gl.createProgram();
   gl.attachShader(pr,sh(gl.VERTEX_SHADER,'#version 300 es\nin vec2 p; void main(){ gl_Position=vec4(p,0.,1.); }'));
-  gl.attachShader(pr,sh(gl.FRAGMENT_SHADER,FS)); gl.linkProgram(pr); gl.useProgram(pr);
+  gl.attachShader(pr,sh(gl.FRAGMENT_SHADER,FS)); gl.linkProgram(pr);
+  if(!gl.getProgramParameter(pr,gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(pr)); gl.useProgram(pr);
   gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());
   gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);   // one big triangle
   gl.enableVertexAttribArray(0); gl.bindAttribLocation(pr,0,'p'); gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0);
@@ -1676,10 +1687,7 @@ function showHud(){
   if(!S.hud){ hud.style.opacity=0; return; }
   hud.textContent=`ASCII Bloom   mode: ${S.mode}  theme: ${S.theme}${S.follow?' (auto)':''}  time: ${S.time}
 flower: ${S.flower} (${S.variety})
-[1] single  [2] bouquet  [3] garden  [4] aurora  [5] koi pond  [6] space
-[F] flower  [V] variety  [T] theme  [D] day/sunset/night
-[L] love  [E] edges  [+/-] size  [R] regrow  [K] caption  [Space] pause  [H] hide
-[M] or mouse to the top-right corner = settings`;
+mouse to the top-right corner = settings`;
   hud.style.opacity=1; clearTimeout(hudTimer); hudTimer=setTimeout(()=>hud.style.opacity=0,6000);
 }
 function setMode(m){ if(SITE&&SCENERIES.includes(m)) return; S.mode=m; newScene(); showHud(); }
@@ -1699,9 +1707,9 @@ let NOPANEL=Q.get('panel')==='0';   // the desktop app hides it by default (it h
 const ROWS=[['scene',()=>SITE?MODES.filter(m=>!SCENERIES.includes(m)):MODES,()=>S.mode,setMode],
   ['flower',FLOWERS,()=>S.flower,setFlower],
   ['variety',varieties,()=>S.variety,setVariety],
-  ['theme',['auto',...THEMES],()=>S.follow?'auto':S.theme,setTheme],
+  ['theme',()=>LOVEONLY?['auto','love']:['auto',...THEMES],()=>S.follow?'auto':S.theme,setTheme],
   ['time',[...TIMES,'sunset/sunrise'],()=>pin!==null||trans?'':S.time,v=>{ unpin(); v==='sunset/sunrise'?toggleDay():setTime(v); }]];
-function drawUI(){ ui.innerHTML=ROWS.filter(r=>!(SITE&&r[0]==='flower')&&!(LOVEONLY&&r[0]==='theme')&&!(SCENERIES.includes(S.mode)&&(r[0]==='flower'||r[0]==='variety'))).map(([n,opts,get])=>`<div><b>${n}</b>${(typeof opts==='function'?opts():opts).map(o=>
+function drawUI(){ ui.innerHTML=ROWS.filter(r=>!(SITE&&r[0]==='flower')&&!(SCENERIES.includes(S.mode)&&(r[0]==='flower'||r[0]==='variety'))).map(([n,opts,get])=>`<div><b>${n}</b>${(typeof opts==='function'?opts():opts).map(o=>
   `<button data-r="${n}" data-v="${o}"${get()===o?' class="sel"':''}>${o==='lily'&&n==='scene'?'single':o}</button>`).join('')}</div>`).join(''); }
 function showUI(ms){ drawUI(); ui.classList.add('on'); clearTimeout(uiTimer);
   uiTimer=setTimeout(function hide(){ if(ui.matches(':hover')) uiTimer=setTimeout(hide,800); else ui.classList.remove('on'); },ms); }
@@ -1715,25 +1723,6 @@ addEventListener('pointermove',e=>{ if(!NOPANEL&&e.clientX>innerWidth-360&&e.cli
 addEventListener('pointerdown',e=>{ if(e.target.closest('#ui')) return; mouse.down=true; mouse.t=performance.now(); rotV=0; });
 addEventListener('pointerup',()=>{ mouse.down=false; if(performance.now()-mouse.t>80) rotV=0; });   // let go after holding still: no fling
 document.documentElement.addEventListener('mouseleave',()=>{ mouse.on=false; mouse.down=false; });
-addEventListener('keydown',e=>{
-  const k=e.key.toLowerCase();
-  if(k>='1'&&k<=String(MODES.length)) setMode(MODES[+k-1]);
-  else if(k==='t') setTheme(THEMES[(THEMES.indexOf(S.theme)+1)%THEMES.length]);
-  else if(k==='l') setTheme(S.theme==='love'&&!S.follow?'auto':'love');
-  else if(k==='f') setFlower(FLOWERS[(FLOWERS.indexOf(S.flower)+1)%FLOWERS.length]);
-  else if(k==='v'){ const vs=varieties(); setVariety(vs[(vs.indexOf(S.variety)+1)%vs.length]); }
-  else if(k==='m'&&!NOPANEL){ if(ui.classList.contains('on')){ clearTimeout(uiTimer); ui.classList.remove('on'); } else showUI(6000); }
-  else if(k==='+'||k==='='){ S.font=Math.min(40,S.font+1); resize(); }
-  else if(k==='-'){ S.font=Math.max(6,S.font-1); resize(); }
-  else if(k==='r') newScene();
-  else if(k==='arrowleft') rotV-=1.5; else if(k==='arrowright') rotV+=1.5;
-  else if(k==='k') S.caption=!S.caption;
-  else if(k==='e') S.edges=!S.edges;
-  else if(k==='d'){ unpin(); toggleDay(); }
-  else if(k===' ') paused=!paused;
-  else if(k==='h'){ S.hud=!S.hud; }
-  showHud(); if(ui.classList.contains('on')) drawUI();
-});
 let rsT=0;   // resize: wait for it to settle, and regrow only if the size really changed (Windows sends several at login)
 addEventListener('resize',()=>{ clearTimeout(rsT); rsT=setTimeout(()=>{ const d=Math.min(2,devicePixelRatio||1);
   if(Math.floor(innerWidth*d)!==W||Math.floor(innerHeight*d)!==H) resize(); },300); });
@@ -1761,6 +1750,7 @@ window.livelyPropertyListener=function(name,val){
 };
 
 resize(); showHud(); requestAnimationFrame(frame);
+toHost('renderer: '+(gl?'webgl2, '+gl.getParameter(gl.getExtension('WEBGL_debug_renderer_info')?.UNMASKED_RENDERER_WEBGL??gl.RENDERER):'cpu'));
 </script>
 </body>
 </html>

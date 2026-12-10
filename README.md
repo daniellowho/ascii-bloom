@@ -28,27 +28,13 @@ Lively pauses the wallpaper when a fullscreen app or game is running, so it won'
 
 Double-click `wallpaper/index.html` to open it in any browser. Press **F11** for fullscreen.
 
-| Key | Action |
-|---|---|
-| `1` `2` `3` | single plant / bouquet / garden |
-| `D` | switch day / night (the sun sets or rises over 9 s); also leaves a picked theme like love, so the look follows the light again |
-| `F` | next flower: bougainvillea â†’ rose â†’ lily â†’ tulip â†’ sunflower â†’ daisy â†’ mixed |
-| `V` | next variety of that flower (e.g. lily: stargazer, casa blanca, tiger, â€¦) |
-| `M` | settings panel (it also appears when the mouse goes to the top-right corner) |
-| `T` | colour theme (night colour, day linen, love) |
-| `L` | love theme: light blush-pink paper with rose-toned flowers, a beating heart for the sun and falling hearts (press again for auto) |
-| `E` | line glyphs ( / \| \ - ) on outlines on/off |
-| `+` `-` | character size |
-| `R` | grow a new random scene |
-| drag / `â†` `â†’` | spin the bouquet |
-| `K` | "bloom.compile()" caption |
-| `Space` | pause Â· `H` hide help |
+Move the mouse to the top-right corner for the settings panel (scene, flower, variety, theme, time of day). Drag to spin the bouquet. There are no keyboard shortcuts.
 
 You can also set options in the URL:
 `index.html?mode=garden&theme=love&font=10&cycle=0`
 
 The sky follows your clock: a sun crosses by day and sets in the evening; at night a crescent moon rises, stars blink and shooting stars streak past. Force it with `?time=day` / `?time=night`, or **Time of day** in Lively's Customise panel.
-By default the flowers bloom once and stay. A new scene grows when you reload, press `R`, or day turns to night (or back). `cycle=40` regrows every 40 s instead.
+By default the flowers bloom once and stay. A new scene grows when you reload or when day turns to night (or back). `cycle=40` regrows every 40 s instead.
 
 ### How it works
 1. Each frame, flowers are drawn as normal vector shapes (stems, each flower's own leaves, petals with shading) onto a tiny hidden canvas, **one pixel per character cell** (2Ã—2 supersampled).

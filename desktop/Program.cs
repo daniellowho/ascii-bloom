@@ -9,7 +9,7 @@ using Microsoft.Win32;
 
 static partial class Program
 {
-    const string Url = "https://bloom.local/index.html?hud=0&fps=auto&themes=love"; // fps=auto: 30 while something moves fast, 15 once it just sways // themes=love: auto or love (L key) only // ponytail: 30 fps halves CPU vs the page's 60; raise here if you want it smoother
+    const string Url = "https://bloom.local/index.html?hud=0&fps=auto&themes=love"; // fps=auto: 30 while something moves fast, 15 once it just sways // themes=love: auto or love (tray > Theme) only // ponytail: 30 fps halves CPU vs the page's 60; raise here if you want it smoother
     static readonly string Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AsciiBloom");
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run", AppKey = @"Software\AsciiBloom";
 
@@ -25,8 +25,12 @@ static partial class Program
         // WebView2 throws "invalid state" (0x8007139F) when a call overlaps a suspend/resume; from an async void that reached
         // the user as .NET's crash dialog. Every UI-thread error lands here: log it and carry on (what "Continue" did).
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
-        Application.ThreadException += (_, e) => Log(e.Exception);
-        AppDomain.CurrentDomain.UnhandledException += (_, e) => Log(e.ExceptionObject as Exception);
+        Application.ThreadException += (_, e) => Log(e.Exception); // only logged: these are mostly harmless overlaps; real breakage is caught by Watchdog, which notifies
+        AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+        {
+            Log(e.ExceptionObject as Exception);
+            if (e.IsTerminating) MessageBox.Show("ASCII Bloom stopped because of an error.\n\nDetails: " + LogText, "ASCII Bloom", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        };
         using var mutex = new Mutex(true, "AsciiBloom.SingleInstance", out bool first);
         if (!first)
         {
@@ -43,10 +47,36 @@ static partial class Program
         foreach (var p in System.Diagnostics.Process.GetProcessesByName("AsciiBloom"))
             if (p.Id != Environment.ProcessId) try { p.Kill(); } catch { }
 
-        // the page is embedded in the exe; write it out so it gets a real origin (location.search works)
-        Directory.CreateDirectory(Path.Combine(Dir, "web"));
-        using (var s = typeof(Program).Assembly.GetManifestResourceStream("index.html"))
-        using (var f = File.Create(Path.Combine(Dir, "web", "index.html"))) s.CopyTo(f);
+        // anything failing before the tray exists would otherwise end the process with no sign at all
+        try { Setup(); }
+        catch (Exception e)
+        {
+            Log(e);
+            if (tray != null) tray.Visible = false;
+            MessageBox.Show($"ASCII Bloom couldn't start:\n\n{e.Message}\n\nDetails: {LogText}", "ASCII Bloom", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            TerminateProcess(GetCurrentProcess(), 1);
+        }
+        Application.Run();
+        // Everything is already cleaned up in ApplicationExit (webviews, hooks, tray icon, wallpaper). .NET's own shutdown
+        // after Main (ProcessExit handlers) was seen to hang, leaving a windowless AsciiBloom.exe behind after Exit:
+        // end the process here instead. Handles (the single-instance mutex too) are released by Windows.
+        mutex.Dispose();
+        TerminateProcess(GetCurrentProcess(), 0);
+    }
+
+    static MsgWindow msgWin;
+    static void Setup()
+    {
+        off = Registry.CurrentUser.OpenSubKey(AppKey)?.GetValue("Off") is 1;
+        // the page is embedded in the exe; write it out so it gets a real origin (location.search works).
+        // Not fatal: if antivirus or a closing copy holds the file, last run's copy still works (no copy at all: the page fails to load and Watchdog says so)
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(Dir, "web"));
+            using var s = typeof(Program).Assembly.GetManifestResourceStream("index.html");
+            using var f = File.Create(Path.Combine(Dir, "web", "index.html")); s.CopyTo(f);
+        }
+        catch (Exception e) { Log(e); }
 
         bool firstRun = FirstRunAutostart();
 
@@ -55,19 +85,21 @@ static partial class Program
         var scene = Pick("Scene", "mode", "garden", Scenes, v => $"setMode('{v}')");
         var flower = Pick("Flower", "flower", "bougainvillea", Flowers, v => $"setFlower('{v}')");
         var time = Pick("Time of day", "time", "auto", Times, v => $"unpin();setTime('{v}')");
-        var auto = new ToolStripMenuItem("Start with Windows") { CheckOnClick = true };
-        auto.Click += (_, _) => SetAutostart(auto.Checked);
+        var theme = Pick("Theme", "theme", "auto", new[] { ("Auto", "auto"), ("Love", "love") }, v => $"setTheme('{v}')");
+        // Store install: the manifest's startup task does it, switched on/off in Windows' Startup apps page
+        var auto = new ToolStripMenuItem(Packaged ? "Start with Windows..." : "Start with Windows") { CheckOnClick = !Packaged };
+        auto.Click += (_, _) => { if (Packaged) System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("ms-settings:startupapps") { UseShellExecute = true }); else SetAutostart(auto.Checked); };
         var onItem = new ToolStripMenuItem("Wallpaper on") { CheckOnClick = true };
         onItem.Click += (_, _) => SetOff(!onItem.Checked);
         var pause = new ToolStripMenuItem("Pause") { CheckOnClick = true };
         pause.Click += (_, _) => { userPaused = pause.Checked; UpdatePause(); };
-        var regrow = new ToolStripMenuItem("Regrow", null, (_, _) => RunAll("newScene()")) { ShortcutKeyDisplayString = "F5" };
-        menu.Items.AddRange(new ToolStripItem[] { scene, flower, time, regrow, new ToolStripSeparator(), onItem, pause, auto, new ToolStripSeparator(),
+        var regrow = new ToolStripMenuItem("Regrow", null, (_, _) => RunAll("newScene()"));
+        menu.Items.AddRange(new ToolStripItem[] { scene, flower, time, theme, regrow, new ToolStripSeparator(), onItem, pause, auto, new ToolStripSeparator(),
                                                   new ToolStripMenuItem("Exit", null, (_, _) => Application.Exit()) });
         menu.Opening += (_, _) =>
         {
-            onItem.Checked = !off; pause.Checked = userPaused; auto.Checked = AutostartOn();
-            scene.Enabled = flower.Enabled = time.Enabled = pause.Enabled = regrow.Enabled = !off;
+            onItem.Checked = !off; pause.Checked = userPaused; auto.Checked = !Packaged && AutostartOn();
+            scene.Enabled = flower.Enabled = time.Enabled = theme.Enabled = pause.Enabled = regrow.Enabled = !off;
             if (Sceneries.Contains(Cur("mode", "garden"))) flower.Enabled = false; // aurora / koi / space have no flower
         };
         tray = new NotifyIcon { Icon = Icon.ExtractAssociatedIcon(Environment.ProcessPath), Text = "ASCII Bloom", ContextMenuStrip = menu, Visible = true };
@@ -75,13 +107,14 @@ static partial class Program
         tray.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) typeof(NotifyIcon).GetMethod("ShowContextMenu", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)?.Invoke(tray, null); };
         if (firstRun)
             tray.ShowBalloonTip(6000, "ASCII Bloom is running",
-                "Click the flower icon in the tray to pick a scene, flower or time of day. F5 on the desktop regrows.", ToolTipIcon.None);
+                "Click the flower icon in the tray to pick a scene, flower or time of day.", ToolTipIcon.None);
+        if (pendingWarn != null) Warn(pendingWarn, true); // raised before the tray existed (autostart setup)
 
-        var msg = new MsgWindow(); // Explorer restart / display change -> rebuild
+        msgWin = new MsgWindow(); // Explorer restart / display change -> rebuild
         // display changes: Windows fires several while it settles after login (resolution, scaling). Wait for them to stop,
         // and rebuild only if the screens really changed; otherwise every one restarted the flowers.
         var displayTimer = new System.Windows.Forms.Timer { Interval = 2000 };
-        displayTimer.Tick += (_, _) => { displayTimer.Stop(); if (ScreensKey() != builtFor) Rebuild(); };
+        displayTimer.Tick += (_, _) => { displayTimer.Stop(); if (ScreensKey() != builtFor) Rebuild("display change"); };
         SystemEvents.DisplaySettingsChanged += (_, _) => { displayTimer.Stop(); displayTimer.Start(); };
         SystemEvents.SessionSwitch += (_, e) =>
         {
@@ -90,7 +123,7 @@ static partial class Program
             UpdatePause();
         };
         var timer = new System.Windows.Forms.Timer { Interval = 1500 };
-        timer.Tick += (_, _) => { UpdatePause(); SaveSettings(); };
+        timer.Tick += (_, _) => { Watchdog(); UpdatePause(); SaveSettings(); };
         timer.Start();
         // react at once when you switch windows, minimise/restore or finish moving one; the timer above stays as the backstop.
         // Debounced: at MINIMIZESTART the window is still animating away, and one Alt+Tab fires several events.
@@ -99,23 +132,57 @@ static partial class Program
             SetWinEventHook(a, b, IntPtr.Zero, windowProc, 0, 0, 0 /*out of context: delivered on this thread*/);
 
         Application.ApplicationExit += (_, _) => { tray.Visible = false; Clear(); RestoreWallpaper(); };
-        Rebuild();
-        Application.Run();
-        GC.KeepAlive(msg);
-        // Everything is already cleaned up in ApplicationExit (webviews, hooks, tray icon, wallpaper). .NET's own shutdown
-        // after Main (ProcessExit handlers) was seen to hang, leaving a windowless AsciiBloom.exe behind after Exit:
-        // end the process here instead. Handles (the single-instance mutex too) are released by Windows.
-        mutex.Dispose();
-        TerminateProcess(GetCurrentProcess(), 0);
+        Rebuild("start");
     }
 
+    // ---- errors the user must see: a tray notification, and the tray tooltip says it until things work again ----
+    const string LogText = @"%LOCALAPPDATA%\AsciiBloom\log.txt";
+    static string pendingWarn, lastWarn; static long lastWarnAt;
+    static readonly System.Windows.Forms.Timer replay = NewReplay();
+    // a balloon sent while the taskbar is being (re)made is lost: TaskbarCreated shows it again once the icon is back
+    static System.Windows.Forms.Timer NewReplay() { var t = new System.Windows.Forms.Timer { Interval = 3000 }; t.Tick += (_, _) => { t.Stop(); if (pendingWarn != null) Warn(pendingWarn, true); }; return t; }
+    static void Warn(string text, bool again = false)
+    {
+        if (!again && text == lastWarn && Environment.TickCount64 - lastWarnAt < 600_000) return; // the same notice at most every 10 min
+        if (!again) Log(null, "warn: " + text);
+        pendingWarn = text;
+        if (tray == null) return; // shown as soon as the tray exists
+        lastWarn = text; lastWarnAt = Environment.TickCount64;
+        string tip = "ASCII Bloom: " + text; tray.Text = tip.Length > 63 ? tip[..63] : tip;
+        tray.ShowBalloonTip(10000, "ASCII Bloom", text, ToolTipIcon.Warning);
+    }
+    static void WarnOver() { if (pendingWarn == null) return; pendingWarn = null; lastWarn = null; if (tray != null) tray.Text = "ASCII Bloom"; }
+
+    // ---- watchdog (every 1.5 s): a wall that broke is rebuilt without waiting for an event that may never come ----
+    // Explorer re-making the desktop at logon (it takes our window down with it), a start that aborted, a WebView2 crash,
+    // a page that never loaded: all of these used to leave the tray running and the desktop empty.
+    static IntPtr builtHost; static bool onFallback; static int failStreak; static long lastFix, lastProbe;
+    static void Watchdog()
+    {
+        if (off || walls.Count == 0) return; // nothing built: Rebuild's own retries (waiting for Explorer / WebView2) handle that
+        long now = Environment.TickCount64;
+        string why = !IsWindow(builtHost) ? "desktop window gone" : string.Join(", ", walls.Select(w => w.Why).Where(s => s != null));
+        // on the Progman fallback (slow logon): move to the proper wallpaper layer once Explorer has made it
+        if (why == "" && onFallback && !ForceFallback && now - lastProbe > 10000)
+        {
+            lastProbe = now;
+            if (FindWallpaperHost(0, out _) != IntPtr.Zero) why = "wallpaper layer appeared";
+        }
+        if (why == "") return;
+        if (failStreak >= 3 && now - lastFix < 30000) return; // keeps failing: retry every 30 s, not every tick
+        lastFix = now;
+        if (++failStreak >= 3) Warn("The wallpaper keeps failing to load; still retrying. Details: " + LogText);
+        Rebuild("watchdog: " + why);
+    }
+    static void WallLoaded() { failStreak = 0; WarnOver(); }
+
     // "Show original wallpaper": no walls at all (webviews closed, ~0 cost), Windows' own wallpaper repainted
-    static bool off = Registry.CurrentUser.OpenSubKey(AppKey)?.GetValue("Off") is 1;
+    static bool off;
     static void SetOff(bool on)
     {
         off = on;
         using (var k = Registry.CurrentUser.CreateSubKey(AppKey)) k.SetValue("Off", on ? 1 : 0);
-        if (on) { Clear(); RestoreWallpaper(); } else Rebuild();
+        if (on) { Clear(); RestoreWallpaper(); } else Rebuild("switched on");
     }
 
     // a local page needs none of Chromium's background services: fewer processes, less memory
@@ -127,33 +194,46 @@ static partial class Program
     static string ScreensKey() => string.Join(";", Screen.AllScreens.Select(s => s.Bounds.ToString()));
     static int rebuildGen;
     static readonly System.Windows.Forms.Timer retryHost = NewRetry();
-    static System.Windows.Forms.Timer NewRetry() { var t = new System.Windows.Forms.Timer { Interval = 1000 }; t.Tick += (_, _) => { t.Stop(); if (walls.Count == 0) Rebuild(); }; return t; }
-    static int hostTries;
+    static System.Windows.Forms.Timer NewRetry() { var t = new System.Windows.Forms.Timer { Interval = 1000 }; t.Tick += (_, _) => { t.Stop(); if (walls.Count == 0) Rebuild("retry"); }; return t; }
+    static int hostTries, envFails; static long waitingSince;
     // test switch: AsciiBloom.exe --fallback skips the WorkerW search and attaches to Progman
     static readonly bool ForceFallback = Environment.GetCommandLineArgs().Contains("--fallback");
     static Task<CoreWebView2Environment> envTask; // shared: two overlapping Rebuilds must not create two environments
-    static async void Rebuild()
+    static async void Rebuild(string why = "")
     {
         int gen = ++rebuildGen; // first: any Rebuild, even one that stops early, cancels older ones still waiting
         builtFor = ScreensKey(); builtAt = Environment.TickCount64;
+        retryHost.Stop();
         Clear();
         if (off) return;
-        IntPtr host = FindWallpaperHost(hostTries >= 5, out string how);
-        // at logon the task starts us before Explorer has made the desktop: try again every second until it exists
+        IntPtr host = FindWallpaperHost(hostTries, out string how);
+        // at logon the task can start us before Explorer has made the desktop: try again every second until it exists
         if (host == IntPtr.Zero)
         {
-            if (hostTries++ == 0) Log(null, $"start: {Environment.OSVersion.Version}, screens {builtFor}, no desktop layer yet, retrying");
-            retryHost.Start(); return;
+            if (how != "no Explorer") hostTries++; // count only tries with Explorer up: a slow logon mustn't push us onto the fallback early
+            if (waitingSince == 0) { waitingSince = Environment.TickCount64; Log(null, $"start ({why}): {Environment.OSVersion.Version}, screens {builtFor}, no desktop layer yet ({how}), retrying"); }
+            else if (Environment.TickCount64 - waitingSince > 60000) Warn("Waiting for the Windows desktop to appear (is Explorer running?). Details: " + LogText);
+            retryHost.Interval = 1000; retryHost.Start(); return;
         }
-        hostTries = 0;
-        Log(null, $"start: {Environment.OSVersion.Version}, screens {builtFor}, host {host} ({how})");
+        hostTries = 0; waitingSince = 0;
+        builtHost = host; onFallback = how.StartsWith("Progman");
+        Log(null, $"start ({why}): {Environment.OSVersion.Version}, screens {builtFor}, host {host} ({how})");
+        if (how.Contains("no icons")) Warn("Couldn't find the desktop's wallpaper layer, so the wallpaper may stay hidden. Details: " + LogText);
         try { envTask ??= CoreWebView2Environment.CreateAsync(null, Path.Combine(Dir, "data"), new CoreWebView2EnvironmentOptions(Lean)); env = await envTask; }
-        catch (Exception e) // WebView2 missing or broken: nothing to show; the next display change/Explorer restart retries
+        catch (Exception e)
         {
-            envTask = null; Log(e);
-            tray?.ShowBalloonTip(8000, "ASCII Bloom", "WebView2 couldn't start, so the wallpaper can't show. Install or repair \"Microsoft Edge WebView2 Runtime\".", ToolTipIcon.Warning);
+            envTask = null;
+            if (gen != rebuildGen) return; // a newer Rebuild is already retrying
+            if (envFails < 3) Log(e); // not every minute forever
+            // often passing: WebView2 updating at logon, or a closed copy's browser still holding the data folder.
+            // Retry quietly a few times; then say so, and keep retrying every minute (it starts working once WebView2 is installed)
+            if (++envFails >= 3) Warn(e is WebView2RuntimeNotFoundException
+                ? "The wallpaper needs \"Microsoft Edge WebView2 Runtime\", which isn't installed. Install it from microsoft.com; ASCII Bloom will start by itself."
+                : "WebView2 couldn't start, so the wallpaper can't show. Repair \"Microsoft Edge WebView2 Runtime\" in Settings > Apps. Details: " + LogText);
+            retryHost.Interval = envFails >= 3 ? 60000 : 5000; retryHost.Start();
             return;
         }
+        envFails = 0;
         if (gen != rebuildGen || off) return; // a newer Rebuild (or Off) ran while we waited: it owns the walls
         foreach (var scr in Screen.AllScreens) walls.Add(new Wall(scr, host));
     }
@@ -179,24 +259,19 @@ static partial class Program
         catch { }
     }
 
-    // ---- F5 on the desktop regrows the flowers (right-click > Refresh deliberately does not) ----
-    static long lastRegrow;
-    static void Regrow()
-    {
-        if (Environment.TickCount64 - lastRegrow < 1000) return;
-        lastRegrow = Environment.TickCount64;
-        foreach (var w in walls) w.Key("r", 0x52);
-    }
+    static HashSet<Wall> wasHidden = new();
     static void UpdatePause()
     {
         var hidden = HiddenWalls();
+        foreach (var w in hidden) if (!wasHidden.Contains(w)) LogCover(w);
+        wasHidden = hidden;
         foreach (var w in walls) w.SetPaused(userPaused || locked || hidden.Contains(w));
         Hooks(walls.Exists(w => !w.Paused)); // no hooks at all while nothing is visible
     }
 
     // ---- input: Explorer's icon view sits on top and takes all input, so forward it to the page ----
-    static IntPtr mouseHook, keyHook;
-    static readonly HookProc mouseProc = MouseHook, keyProc = KeyHook; // fields keep the delegates alive
+    static IntPtr mouseHook;
+    static readonly HookProc mouseProc = MouseHook; // a field keeps the delegate alive
     static readonly System.Windows.Forms.Timer soon = new() { Interval = 80 };
     static readonly WinEventProc windowProc = (_, _, _, _, _, _, _) => { soon.Stop(); soon.Start(); };
     static Wall hovered;
@@ -209,12 +284,11 @@ static partial class Program
         {
             IntPtr mod = GetModuleHandle(null);
             mouseHook = SetWindowsHookEx(14 /*WH_MOUSE_LL*/, mouseProc, mod, 0);
-            keyHook = SetWindowsHookEx(13 /*WH_KEYBOARD_LL*/, keyProc, mod, 0);
         }
         else
         {
-            UnhookWindowsHookEx(mouseHook); UnhookWindowsHookEx(keyHook);
-            mouseHook = keyHook = IntPtr.Zero;
+            UnhookWindowsHookEx(mouseHook);
+            mouseHook = IntPtr.Zero;
             hovered?.Leave(); hovered = null;
         }
     }
@@ -246,31 +320,6 @@ static partial class Program
         return CallNextHookEx(IntPtr.Zero, code, msg, data);
     }
 
-    // Keys go to the page only while the desktop itself is focused (you clicked on it); typing in apps is never touched.
-    static IntPtr KeyHook(int code, IntPtr msg, IntPtr data)
-    {
-        try
-        {
-            if ((int)msg == 0x0100 /*WM_KEYDOWN*/ && IsDesktop(GetForegroundWindow())
-                && !Held(0x11) && !Held(0x12) && !Held(0x5B) && !Held(0x5C)) // leave Ctrl/Alt/Win shortcuts to Windows
-            {
-                int vk = Marshal.ReadInt32(data);
-                if (vk == 0x74 /*F5*/) Regrow();
-                string key = vk switch
-                {
-                    >= 0x30 and <= 0x39 or >= 0x41 and <= 0x5A => ((char)vk).ToString().ToLowerInvariant(),
-                    0xBB => "=", 0x6B => "+", 0xBD or 0x6D => "-", 0x20 => " ",
-                    0x25 => "ArrowLeft", 0x27 => "ArrowRight",
-                    _ => null
-                };
-                IntPtr fg = GetForegroundWindow(); // a wall that has focus itself (form.Show() activates it) already gets the key natively
-                if (key != null) { foreach (var w in walls) if (!w.Owns(fg)) w.Key(key, vk); dirty = walls.FirstOrDefault(); } // same change on every screen
-            }
-        }
-        catch { }
-        return CallNextHookEx(IntPtr.Zero, code, msg, data);
-    }
-    static bool Held(int vk) => (GetAsyncKeyState(vk) & 0x8000) != 0;
 
     // A screen's wall is hidden when app windows together cover all of it: start from the screen's rectangle,
     // subtract every visible window's real frame, and see if anything is left. Maximised/fullscreen is just one case.
@@ -291,6 +340,26 @@ static partial class Program
         return hidden;
     }
 
+    // Which windows paused a screen, once per distinct set: when it "never moves" on someone's PC, the log names the
+    // overlay (game bar, recorder...) that Opaque() mistook for a real window.
+    static readonly HashSet<string> coverLogged = new();
+    static void LogCover(Wall w)
+    {
+        var b = w.Screen.Bounds; var names = new List<string>();
+        EnumWindows((h, _) =>
+        {
+            if (Opaque(h) && GetWindowRect(h, out RECT r) && r.L < b.Right && r.R > b.Left && r.T < b.Bottom && r.B > b.Top)
+            {
+                var c = new StringBuilder(64); GetClassName(h, c, 64); GetWindowThreadProcessId(h, out uint pid);
+                string exe; try { using var p = System.Diagnostics.Process.GetProcessById((int)pid); exe = p.ProcessName; } catch { exe = "?"; }
+                names.Add($"{exe}/{c}");
+            }
+            return names.Count < 6; // topmost few are enough
+        }, IntPtr.Zero);
+        string s = string.Join(", ", names);
+        if (coverLogged.Add(s)) Log(null, $"screen {b} paused, covered by: {s}");
+    }
+
     // windows that really block the view: visible, not minimised, not cloaked (hidden UWP/virtual-desktop windows),
     // not the desktop or our own walls, and not click-through overlays (GPU/recording overlays are layered + transparent/tool windows)
     static bool Opaque(IntPtr h)
@@ -306,11 +375,11 @@ static partial class Program
     // Ask Progman for the WorkerW that sits between the wallpaper and the icons.
     // Some Windows builds only split the layer off for one form of 0x052C, so send both (the same pair Lively/Wallpaper Engine send).
     // fallback: after a few failed tries, attach to Progman itself (Wall puts us at the bottom, under the icons).
-    static IntPtr FindWallpaperHost(bool fallback, out string how)
+    static IntPtr FindWallpaperHost(int tries, out string how)
     {
         how = "none";
         IntPtr progman = FindWindow("Progman", null);
-        if (progman == IntPtr.Zero) return IntPtr.Zero; // Explorer not up yet
+        if (progman == IntPtr.Zero) { how = "no Explorer"; return IntPtr.Zero; } // Explorer not up yet
         SendMessageTimeout(progman, 0x052C, IntPtr.Zero, IntPtr.Zero, 0, 1000, out _);
         SendMessageTimeout(progman, 0x052C, (IntPtr)0xD, (IntPtr)1, 0, 1000, out _);
         if (ForceFallback) { how = "Progman fallback, forced"; return progman; }
@@ -326,7 +395,11 @@ static partial class Program
             return true;
         }, IntPtr.Zero);
         if (found != IntPtr.Zero) { how = "classic WorkerW"; return found; }
-        if (fallback) { how = "Progman fallback"; return progman; }
+        // Progman itself, but only once it holds the icons: the wall goes right under them. Before that it would land behind
+        // the wallpaper Explorer makes next. After 30 s take it anyway (and warn); Watchdog moves us if the real layer turns up.
+        bool icons = FindWindowEx(progman, IntPtr.Zero, "SHELLDLL_DefView", null) != IntPtr.Zero;
+        if (tries >= 5 && icons) { how = "Progman fallback"; return progman; }
+        if (tries >= 30) { how = "Progman fallback, no icons found"; return progman; }
         return IntPtr.Zero;
     }
 
@@ -338,12 +411,17 @@ static partial class Program
         bool paused;
         public bool Paused => paused || wv.CoreWebView2 == null;
         public bool Ready => wv.CoreWebView2 != null;
-        public bool Owns(IntPtr h) => h == form.Handle || IsChild(form.Handle, h);
+        // our window's raw handle: form.Handle would quietly re-create a destroyed window as a top-level one
+        readonly IntPtr hwnd, host; readonly long born = Environment.TickCount64;
+        bool failed, loaded;
+        // why this wall needs rebuilding, or null while it's fine (Watchdog)
+        public string Why => failed ? "start or webview failed" : !IsWindow(hwnd) ? "window destroyed" : GetAncestor(hwnd, 1 /*GA_PARENT*/) != host ? "detached from desktop"
+                           : !loaded && Environment.TickCount64 - born > 60000 ? "page didn't load in 60 s" : null;
 
         // CDP Input.* takes CSS pixels relative to the page
         string Pos(POINT p)
         {
-            double s = GetDpiForWindow(form.Handle) / 96.0;
+            double s = GetDpiForWindow(hwnd) / 96.0;
             return $"\"x\":{(p.X - Screen.Bounds.Left) / s:0.#},\"y\":{(p.Y - Screen.Bounds.Top) / s:0.#}";
         }
         void Cdp(string method, string json) { try { _ = wv.CoreWebView2?.CallDevToolsProtocolMethodAsync(method, json); } catch { } }
@@ -368,8 +446,6 @@ static partial class Program
         }
         public void Button(string type, POINT p) =>
             Cdp("Input.dispatchMouseEvent", $"{{\"type\":\"{type}\",{Pos(p)},\"button\":\"left\",\"buttons\":{(type == "mousePressed" ? 1 : 0)},\"clickCount\":1}}");
-        public void Key(string key, int vk) =>
-            Cdp("Input.dispatchKeyEvent", $"{{\"type\":\"rawKeyDown\",\"key\":{System.Text.Json.JsonSerializer.Serialize(key)},\"windowsVirtualKeyCode\":{vk}}}");
         // a paused (suspended) webview runs no script, so wake it for the call and put it back to sleep
         public async Task<string> Eval(string js)
         {
@@ -393,20 +469,23 @@ static partial class Program
             wv = new WebView2 { Dock = DockStyle.Fill, DefaultBackgroundColor = Color.Black };
             form.Controls.Add(wv);
             form.Show();
-            SetParent(form.Handle, host);
+            hwnd = form.Handle; this.host = host;
+            // host died between finding it and now: don't leave a full-screen window over the apps; Watchdog rebuilds
+            if (SetParent(hwnd, host) == IntPtr.Zero) { failed = true; form.Hide(); return; }
             var p = new POINT { X = scr.Bounds.Left, Y = scr.Bounds.Top };
             ScreenToClient(host, ref p);
             // host is Progman itself (fallback): sit right under the icons (SHELLDLL_DefView), above Progman's own wallpaper WorkerW
             IntPtr icons = FindWindowEx(host, IntPtr.Zero, "SHELLDLL_DefView", null);
-            SetWindowPos(form.Handle, icons, p.X, p.Y, scr.Bounds.Width, scr.Bounds.Height,
+            SetWindowPos(hwnd, icons, p.X, p.Y, scr.Bounds.Width, scr.Bounds.Height,
                          icons == IntPtr.Zero ? 0x0014 /*NOZORDER|NOACTIVATE*/ : 0x0010 /*NOACTIVATE*/);
             Init();
         }
 
         async void Init()
         {
+            // e.g. E_ABORT when Explorer re-makes the desktop mid-start (seen at logon on 24H2), or a Rebuild disposed this wall
             try { await Start(); }
-            catch (Exception e) { Log(e); } // often a Rebuild disposed this wall mid-start (the new wall replaces it); anything else needs to be in the log
+            catch (Exception e) { failed = true; Log(e); }
         }
         async Task Start()
         {
@@ -422,6 +501,25 @@ static partial class Program
             // so clear mouse.on right after the page's own pointermove handler sets it
             await c.AddScriptToExecuteOnDocumentCreatedAsync(
                 "addEventListener('DOMContentLoaded',()=>addEventListener('pointermove',()=>{mouse.on=false}))");
+            c.ProcessFailed += (_, e) =>
+            {
+                Log(null, $"webview process failed: {e.ProcessFailedKind}, {e.Reason}, exit {e.ExitCode}");
+                if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.BrowserProcessExited) envTask = null; // the shared environment died with it
+                if (e.ProcessFailedKind is CoreWebView2ProcessFailedKind.BrowserProcessExited or CoreWebView2ProcessFailedKind.RenderProcessExited
+                    or CoreWebView2ProcessFailedKind.RenderProcessUnresponsive or CoreWebView2ProcessFailedKind.GpuProcessExited) failed = true; // Watchdog rebuilds
+            };
+            c.NavigationCompleted += (_, e) =>
+            {
+                if (e.IsSuccess) { loaded = true; WallLoaded(); }
+                else { failed = true; Log(null, $"page didn't load: {e.WebErrorStatus}"); }
+            };
+            // the page reports its renderer and any script error (wallpaper/index.html, toHost)
+            c.WebMessageReceived += (_, e) =>
+            {
+                string m; try { m = e.TryGetWebMessageAsString(); } catch { return; }
+                Log(null, "page: " + m);
+                if (m.StartsWith("error")) Warn("The wallpaper hit an error and may not show properly. Details: " + LogText);
+            };
             string saved = SavedParams();
             c.Navigate(Url + (saved == "" ? "" : "&" + saved) + (saved.Contains("panel=1") ? "" : "&panel=0"));   // top-right menu: off unless switched on
         }
@@ -430,7 +528,8 @@ static partial class Program
         // capture while it's mid-suspend). That is harmless: the next UpdatePause tick retries, so never let it reach the user.
         public async void SetPaused(bool on)
         {
-            if (on == paused || wv.CoreWebView2 == null) return;
+            // not before the page has loaded (its frozen frame would be black), and never on a broken wall (Watchdog replaces it)
+            if (on == paused || wv.CoreWebView2 == null || !loaded || Why != null) return;
             paused = on;
             var c = wv.CoreWebView2;
             try
@@ -458,7 +557,12 @@ static partial class Program
             catch { paused = false; wv.Visible = true; try { c.MemoryUsageTargetLevel = CoreWebView2MemoryUsageTargetLevel.Normal; if (c.IsSuspended) c.Resume(); } catch { } } // pause failed: stay running and visible; UpdatePause tries again
         }
 
-        public void Dispose() { wv.Dispose(); form.BackgroundImage?.Dispose(); form.Dispose(); }
+        // a wall whose window Explorer already destroyed may throw here; that must not stop Clear() from emptying the list
+        public void Dispose()
+        {
+            try { wv.Dispose(); } catch (Exception e) { Log(e); }
+            try { form.BackgroundImage?.Dispose(); form.Dispose(); } catch (Exception e) { Log(e); }
+        }
     }
 
     // showing the wall must not steal focus from whatever app you're in
@@ -475,7 +579,8 @@ static partial class Program
         public MsgWindow() => CreateHandle(new CreateParams());
         protected override void WndProc(ref Message m)
         {
-            if (m.Msg == TaskbarCreated) Rebuild(); // Explorer restarted: our host WorkerW is gone
+            // Explorer restarted: Watchdog rebuilds if our host died (usually already done by its own tick); any notice shown meanwhile was lost
+            if (m.Msg == TaskbarCreated) { Watchdog(); replay.Start(); }
             base.WndProc(ref m);
         }
     }
@@ -484,6 +589,7 @@ static partial class Program
     static bool FirstRunAutostart()
     {
         using var k = Registry.CurrentUser.CreateSubKey(AppKey);
+        if (Packaged) { if (k.GetValue("AutostartInit") != null) return false; k.SetValue("AutostartInit", 1); return true; } // no scheduled task: its path would break on every Store update
         if (k.GetValue("AutostartInit") != null) { if (AutostartOn() || Registry.CurrentUser.OpenSubKey(RunKey)?.GetValue("AsciiBloom") != null) SetAutostart(true); return false; } // migrates the old Run entry; refreshes the path if the exe moved
         SetAutostart(true);
         k.SetValue("AutostartInit", 1);
@@ -516,7 +622,7 @@ static partial class Program
     static readonly (string text, string val)[] Times = { ("Auto (clock)", "auto"), ("Day", "day"), ("Sunset", "sunset"), ("Night", "night") };
     static readonly string[] Sceneries = { "aurora", "koi", "space" };
 
-    // the current choice: the saved params (re-read from the page 1.5 s after any change, keys on the desktop included), else the page default
+    // the current choice: the saved params (re-read from the page 1.5 s after any change), else the page default
     static string Cur(string key, string def) => System.Web.HttpUtility.ParseQueryString(SavedParams())[key] ?? def;
     static ToolStripMenuItem Pick(string text, string key, string def, (string text, string val)[] opts, Func<string, string> js)
     {
@@ -533,21 +639,33 @@ static partial class Program
     {
         using (var k = Registry.CurrentUser.CreateSubKey(RunKey)) k.DeleteValue("AsciiBloom", false); // old builds used the Run key
         if (!on) { Schtasks($"/delete /tn {TaskName} /f"); return; }
-        string u = System.Security.Principal.WindowsIdentity.GetCurrent().Name, exe = System.Security.SecurityElement.Escape(Environment.ProcessPath);
+        // the SID, not DOMAIN\name: Microsoft (Entra ID) and renamed accounts don't always map back from the name
+        string u = System.Security.Principal.WindowsIdentity.GetCurrent().User.Value, exe = System.Security.SecurityElement.Escape(Environment.ProcessPath);
+        // Delay: start once the logon rush (other startup apps, Explorer, updates) has settled, not in the middle of it
         string xml = $@"<?xml version=""1.0"" encoding=""UTF-16""?><Task version=""1.2"" xmlns=""http://schemas.microsoft.com/windows/2004/02/mit/task"">" +
-            $"<Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{u}</UserId></LogonTrigger></Triggers>" +
+            $"<Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{u}</UserId><Delay>PT45S</Delay></LogonTrigger></Triggers>" +
             $"<Principals><Principal id=\"A\"><UserId>{u}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>" +
             "<Settings><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>" +
             "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>4</Priority><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy></Settings>" +
             $"<Actions Context=\"A\"><Exec><Command>{exe}</Command></Exec></Actions></Task>";
         string f = Path.Combine(Dir, "task.xml");
         File.WriteAllText(f, xml, Encoding.Unicode);
-        Schtasks($"/create /tn {TaskName} /xml \"{f}\" /f");
+        if (Schtasks($"/create /tn {TaskName} /xml \"{f}\" /f") != 0) Warn("Couldn't set up Start with Windows; start ASCII Bloom yourself after signing in. Details: " + LogText);
     }
     static int Schtasks(string args)
     {
-        try { using var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("schtasks", args) { CreateNoWindow = true, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true });
-              p.WaitForExit(5000); return p.ExitCode; } catch { return -1; }
+        // waiting here blocks the UI thread, and Windows silently drops a low-level mouse hook that stalls: unhook meanwhile
+        bool hooked = mouseHook != IntPtr.Zero;
+        if (hooked) Hooks(false);
+        try
+        {
+            using var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("schtasks", args) { CreateNoWindow = true, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true });
+            if (!p.WaitForExit(5000)) { try { p.Kill(); } catch { } return -1; }
+            if (p.ExitCode != 0 && args.StartsWith("/create")) Log(null, $"schtasks {args}: exit {p.ExitCode} {p.StandardError.ReadToEnd().Trim()}");
+            return p.ExitCode;
+        }
+        catch (Exception e) { Log(e); return -1; }
+        finally { if (hooked) Hooks(true); }
     }
 
     static void RestoreWallpaper()
@@ -563,6 +681,10 @@ static partial class Program
     [StructLayout(LayoutKind.Sequential)] struct MSLLHOOKSTRUCT { public POINT pt; public int data, flags, time; public IntPtr extra; }
     delegate IntPtr HookProc(int code, IntPtr w, IntPtr l);
     delegate void WinEventProc(IntPtr hook, uint ev, IntPtr hwnd, int obj, int child, uint thread, uint time);
+    // installed from the Store (MSIX)? Unpackaged processes get APPMODEL_ERROR_NO_PACKAGE (15700)
+    static readonly bool Packaged = GetCurrentPackageFullName(ref pkgLen, null) != 15700;
+    static int pkgLen;
+    [DllImport("kernel32", CharSet = CharSet.Unicode)] static extern int GetCurrentPackageFullName(ref int len, StringBuilder name);
     [DllImport("user32")] static extern IntPtr SetWinEventHook(uint min, uint max, IntPtr mod, WinEventProc f, uint pid, uint tid, uint flags);
     [DllImport("user32")] static extern bool UnhookWinEvent(IntPtr h);
     [DllImport("user32")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
@@ -572,8 +694,7 @@ static partial class Program
     [DllImport("kernel32", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandle(string n);
     [DllImport("user32")] static extern IntPtr WindowFromPoint(POINT p);
     [DllImport("user32")] static extern IntPtr GetAncestor(IntPtr h, int flags);
-    [DllImport("user32")] static extern bool IsChild(IntPtr parent, IntPtr h);
-    [DllImport("user32")] static extern short GetAsyncKeyState(int vk);
+    [DllImport("user32")] static extern bool IsWindow(IntPtr h);
     [DllImport("user32")] static extern int GetDpiForWindow(IntPtr h);
     delegate bool EnumProc(IntPtr h, IntPtr l);
     [DllImport("user32")] static extern IntPtr FindWindow(string c, string n);
@@ -583,7 +704,6 @@ static partial class Program
     [DllImport("user32")] static extern IntPtr SetParent(IntPtr child, IntPtr parent);
     [DllImport("user32")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, int flags);
     [DllImport("user32")] static extern bool ScreenToClient(IntPtr h, ref POINT p);
-    [DllImport("user32")] static extern IntPtr GetForegroundWindow();
     [DllImport("gdi32")] static extern IntPtr CreateRectRgn(int l, int t, int r, int b);
     [DllImport("gdi32")] static extern int CombineRgn(IntPtr dst, IntPtr a, IntPtr b, int mode);
     [DllImport("gdi32")] static extern int GetRgnBox(IntPtr rgn, out RECT r);
